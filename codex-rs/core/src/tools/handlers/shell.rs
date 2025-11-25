@@ -288,6 +288,14 @@ impl ShellHandler {
         }
 
         let source = ExecCommandSource::Agent;
+
+        if let Some(message) = turn
+            .should_reject_shell_command(&exec_params.command, exec_params.cwd.as_path())
+            .await
+        {
+            return Err(FunctionCallError::RespondToModel(message));
+        }
+
         let emitter = ToolEmitter::shell(
             exec_params.command.clone(),
             exec_params.cwd.clone(),
@@ -324,7 +332,14 @@ impl ShellHandler {
             .run(&mut runtime, &req, &tool_ctx, &turn, turn.approval_policy)
             .await;
         let event_ctx = ToolEventCtx::new(session.as_ref(), turn.as_ref(), &call_id, None);
-        let content = emitter.finish(event_ctx, out).await?;
+        let content_result = emitter.finish(event_ctx, out).await;
+        turn.record_shell_command_result(
+            exec_params.command.clone(),
+            exec_params.cwd.clone(),
+            &content_result,
+        )
+        .await;
+        let content = content_result?;
         Ok(ToolOutput::Function {
             content,
             content_items: None,

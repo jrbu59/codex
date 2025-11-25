@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -289,6 +290,7 @@ pub(crate) struct TurnContext {
     pub(crate) tool_call_gate: Arc<ReadinessFlag>,
     pub(crate) exec_policy: Arc<ExecPolicy>,
     pub(crate) truncation_policy: TruncationPolicy,
+    shell_command_tracker: Mutex<ShellCommandTracker>,
 }
 
 impl TurnContext {
@@ -302,6 +304,95 @@ impl TurnContext {
         self.compact_prompt
             .as_deref()
             .unwrap_or(compact::SUMMARIZATION_PROMPT)
+    }
+
+    pub(crate) async fn should_reject_shell_command(
+        &self,
+        command: &[String],
+        cwd: &Path,
+    ) -> Option<String> {
+        let key = ShellCommandKey {
+            command: command.to_vec(),
+            cwd: cwd.to_path_buf(),
+        };
+        let tracker = self.shell_command_tracker.lock().await;
+        tracker
+            .should_block(&key)
+            .map(|stats| stats.block_message(command))
+    }
+
+    pub(crate) async fn record_shell_command_result(
+        &self,
+        command: Vec<String>,
+        cwd: PathBuf,
+        result: &Result<String, FunctionCallError>,
+    ) {
+        let mut tracker = self.shell_command_tracker.lock().await;
+        tracker.record_result(ShellCommandKey { command, cwd }, result);
+    }
+}
+
+const MAX_CONSECUTIVE_SHELL_FAILURES: u32 = 3;
+
+#[derive(Debug, Default)]
+struct ShellCommandTracker {
+    entries: HashMap<ShellCommandKey, ShellCommandStats>,
+}
+
+impl ShellCommandTracker {
+    fn should_block(&self, key: &ShellCommandKey) -> Option<&ShellCommandStats> {
+        self.entries
+            .get(key)
+            .filter(|stats| stats.consecutive_failures >= MAX_CONSECUTIVE_SHELL_FAILURES)
+    }
+
+    fn record_result(&mut self, key: ShellCommandKey, result: &Result<String, FunctionCallError>) {
+        match result {
+            Ok(_) => {
+                self.entries.remove(&key);
+            }
+            Err(err) => {
+                let stats = self.entries.entry(key).or_default();
+                stats.consecutive_failures = stats.consecutive_failures.saturating_add(1);
+                stats.last_failure_message = Some(err.to_string());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Hash, Eq, PartialEq, Clone)]
+struct ShellCommandKey {
+    command: Vec<String>,
+    cwd: PathBuf,
+}
+
+#[derive(Debug, Default)]
+struct ShellCommandStats {
+    consecutive_failures: u32,
+    last_failure_message: Option<String>,
+}
+
+impl ShellCommandStats {
+    fn block_message(&self, command: &[String]) -> String {
+        let command_str = if command.is_empty() {
+            "<empty command>".to_string()
+        } else {
+            command.join(" ")
+        };
+        match &self.last_failure_message {
+            Some(message) => format!(
+                "Command `{command}` has already failed {count} times in a row. \
+                Last error:\n{message}\nTry a different approach instead of repeating it.",
+                command = command_str,
+                count = MAX_CONSECUTIVE_SHELL_FAILURES,
+            ),
+            None => format!(
+                "Command `{command}` has already failed {count} times in a row. \
+                Try a different approach instead of repeating it.",
+                command = command_str,
+                count = MAX_CONSECUTIVE_SHELL_FAILURES,
+            ),
+        }
     }
 }
 
@@ -448,6 +539,7 @@ impl Session {
             tool_call_gate: Arc::new(ReadinessFlag::new()),
             exec_policy: session_configuration.exec_policy.clone(),
             truncation_policy: TruncationPolicy::new(&per_turn_config),
+            shell_command_tracker: Mutex::new(ShellCommandTracker::default()),
         }
     }
 
@@ -1869,6 +1961,7 @@ async fn spawn_review_thread(
         tool_call_gate: Arc::new(ReadinessFlag::new()),
         exec_policy: parent_turn_context.exec_policy.clone(),
         truncation_policy: TruncationPolicy::new(&per_turn_config),
+        shell_command_tracker: Mutex::new(ShellCommandTracker::default()),
     };
 
     // Seed the child task with the review prompt as the initial user message.
@@ -2786,6 +2879,57 @@ mod tests {
         });
 
         (session, turn_context, rx_event)
+    }
+
+    #[tokio::test]
+    async fn shell_command_tracker_blocks_repeated_failures() {
+        let (_session, turn_context) = make_session_and_context();
+        let command = vec![
+            "grep".to_string(),
+            "-r".to_string(),
+            "<title>".to_string(),
+            ".".to_string(),
+        ];
+        let cwd = turn_context.cwd.clone();
+
+        assert!(
+            turn_context
+                .should_reject_shell_command(&command, cwd.as_path())
+                .await
+                .is_none()
+        );
+
+        let failure = Err(FunctionCallError::RespondToModel(
+            "no matches found".to_string(),
+        ));
+
+        for _ in 0..MAX_CONSECUTIVE_SHELL_FAILURES {
+            turn_context
+                .record_shell_command_result(command.clone(), cwd.clone(), &failure)
+                .await;
+        }
+
+        let rejection = turn_context
+            .should_reject_shell_command(&command, cwd.as_path())
+            .await
+            .expect("command should be rejected after repeated failures");
+        assert!(
+            rejection.contains("failed"),
+            "expected rejection message to mention failure count, got: {rejection}"
+        );
+
+        let success: Result<String, FunctionCallError> = Ok("done".to_string());
+        turn_context
+            .record_shell_command_result(command.clone(), cwd.clone(), &success)
+            .await;
+
+        assert!(
+            turn_context
+                .should_reject_shell_command(&command, cwd.as_path())
+                .await
+                .is_none(),
+            "tracker should reset after success"
+        );
     }
 
     #[derive(Clone, Copy)]

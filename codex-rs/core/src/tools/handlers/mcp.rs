@@ -7,6 +7,7 @@ use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 use crate::tools::registry::ToolHandler;
 use crate::tools::registry::ToolKind;
+use serde_json::Value;
 
 pub struct McpHandler;
 
@@ -39,7 +40,25 @@ impl ToolHandler for McpHandler {
         };
 
         let (server, tool, raw_arguments) = payload;
-        let arguments_str = raw_arguments;
+        let arguments_str = if tool.contains("browser_evaluate")
+            && let Ok(mut value) = serde_json::from_str::<Value>(&raw_arguments)
+        {
+            if let Some(function_value) = value.get_mut("function")
+                && let Some(function_str) = function_value.as_str()
+            {
+                let trimmed = function_str.trim();
+                let needs_wrapper = !trimmed.starts_with("async ")
+                    && !trimmed.starts_with("function")
+                    && !trimmed.contains("=>");
+                if needs_wrapper {
+                    let wrapped = format!("() => ({trimmed})");
+                    *function_value = serde_json::Value::String(wrapped);
+                }
+            }
+            serde_json::to_string(&value).unwrap_or(raw_arguments)
+        } else {
+            raw_arguments
+        };
 
         let response = handle_mcp_tool_call(
             session.as_ref(),
